@@ -1,0 +1,605 @@
+name: Build Light Wars APK
+
+on:
+  workflow_dispatch:
+  push:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - uses: android-actions/setup-android@v3
+
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: "8.9"
+
+      - name: Write project files
+        run: |
+          mkdir -p src/main/kotlin
+
+          cat > settings.gradle.kts <<'EOF'
+          pluginManagement {
+              repositories {
+                  google()
+                  mavenCentral()
+                  gradlePluginPortal()
+              }
+          }
+          dependencyResolutionManagement {
+              repositoriesMode.set(RepositoriesMode.FAIL_ON_PROJECT_REPOS)
+              repositories {
+                  google()
+                  mavenCentral()
+              }
+          }
+          rootProject.name = "LightWars"
+          EOF
+
+          cat > gradle.properties <<'EOF'
+          android.useAndroidX=true
+          org.gradle.jvmargs=-Xmx2g
+          EOF
+
+          cat > build.gradle.kts <<'EOF'
+          plugins {
+              id("com.android.application") version "8.5.2"
+              id("org.jetbrains.kotlin.android") version "1.9.24"
+          }
+
+          android {
+              namespace = "com.lightwars.ar"
+              compileSdk = 34
+
+              defaultConfig {
+                  applicationId = "com.lightwars.ar"
+                  minSdk = 24
+                  targetSdk = 34
+                  versionCode = 1
+                  versionName = "1.0"
+              }
+
+              compileOptions {
+                  sourceCompatibility = JavaVersion.VERSION_17
+                  targetCompatibility = JavaVersion.VERSION_17
+              }
+              kotlinOptions {
+                  jvmTarget = "17"
+              }
+          }
+
+          dependencies {
+              implementation("androidx.core:core-ktx:1.13.1")
+              implementation("androidx.appcompat:appcompat:1.7.0")
+              implementation("androidx.camera:camera-core:1.3.4")
+              implementation("androidx.camera:camera-camera2:1.3.4")
+              implementation("androidx.camera:camera-lifecycle:1.3.4")
+              implementation("androidx.camera:camera-view:1.3.4")
+          }
+          EOF
+
+          cat > src/main/AndroidManifest.xml <<'EOF'
+          <?xml version="1.0" encoding="utf-8"?>
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+              <uses-permission android:name="android.permission.CAMERA" />
+              <uses-feature android:name="android.hardware.camera" android:required="true" />
+              <application
+                  android:allowBackup="false"
+                  android:label="Light Wars"
+                  android:theme="@style/Theme.AppCompat.NoActionBar">
+                  <activity
+                      android:name=".MainActivity"
+                      android:exported="true"
+                      android:screenOrientation="portrait">
+                      <intent-filter>
+                          <action android:name="android.intent.action.MAIN" />
+                          <category android:name="android.intent.category.LAUNCHER" />
+                      </intent-filter>
+                  </activity>
+              </application>
+          </manifest>
+          EOF
+
+          cat > src/main/kotlin/MainActivity.kt <<'EOF'
+          package com.lightwars.ar
+
+          import android.Manifest
+          import android.content.Context
+          import android.content.pm.PackageManager
+          import android.graphics.Canvas
+          import android.graphics.Color
+          import android.graphics.Paint
+          import android.graphics.Typeface
+          import android.graphics.drawable.GradientDrawable
+          import android.media.AudioManager
+          import android.media.ToneGenerator
+          import android.os.Bundle
+          import android.os.Handler
+          import android.os.Looper
+          import android.view.Gravity
+          import android.view.HapticFeedbackConstants
+          import android.view.View
+          import android.view.ViewGroup
+          import android.view.WindowManager
+          import android.widget.Button
+          import android.widget.FrameLayout
+          import android.widget.LinearLayout
+          import android.widget.SeekBar
+          import android.widget.TextView
+          import androidx.activity.result.contract.ActivityResultContracts
+          import androidx.appcompat.app.AppCompatActivity
+          import androidx.camera.core.Camera
+          import androidx.camera.core.CameraSelector
+          import androidx.camera.core.ImageAnalysis
+          import androidx.camera.core.ImageProxy
+          import androidx.camera.core.Preview
+          import androidx.camera.lifecycle.ProcessCameraProvider
+          import androidx.camera.view.PreviewView
+          import androidx.core.content.ContextCompat
+          import java.util.concurrent.ExecutorService
+          import java.util.concurrent.Executors
+
+          private const val ROUND_SECONDS = 60
+          private val CYAN = Color.parseColor("#2EE6FF")
+          private val PINK = Color.parseColor("#FF3D9A")
+          private val LIME = Color.parseColor("#7DFF6B")
+          private val BG = Color.parseColor("#070B14")
+          private val MUTED = Color.parseColor("#7F93B0")
+
+          class ReticleView(context: Context) : View(context) {
+              var locked = false
+                  set(value) {
+                      field = value
+                      invalidate()
+                  }
+
+              private val paint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                  style = Paint.Style.STROKE
+                  strokeWidth = 6f
+              }
+
+              override fun onDraw(canvas: Canvas) {
+                  val cx = width / 2f
+                  val cy = height / 2f
+                  val r = minOf(width, height) * (if (locked) 0.13f else 0.15f)
+                  paint.color = if (locked) LIME else CYAN
+                  canvas.drawCircle(cx, cy, r, paint)
+                  canvas.drawLine(cx - r * 0.6f, cy, cx + r * 0.6f, cy, paint)
+                  canvas.drawLine(cx, cy - r * 0.6f, cx, cy + r * 0.6f, paint)
+              }
+          }
+
+          class MainActivity : AppCompatActivity() {
+
+              private val modeNames = arrayOf("ضوء ساطع", "أحمر", "أخضر", "أزرق")
+
+              @Volatile private var modeIndex = 0
+              @Volatile private var sensitivity = 6
+              @Volatile private var lockFrames = 0
+              @Volatile private var locked = false
+
+              private var playing = false
+              private var score = 0
+              private var shots = 0
+              private var timeLeft = ROUND_SECONDS
+              private var lastFire = 0L
+              private var torchOn = false
+              private var camera: Camera? = null
+
+              private lateinit var analysisExecutor: ExecutorService
+              private val handler = Handler(Looper.getMainLooper())
+              private var tone: ToneGenerator? = null
+
+              private lateinit var previewView: PreviewView
+              private lateinit var reticle: ReticleView
+              private lateinit var flashView: View
+              private lateinit var scoreText: TextView
+              private lateinit var timeText: TextView
+              private lateinit var accText: TextView
+              private lateinit var torchButton: Button
+              private lateinit var startOverlay: LinearLayout
+              private lateinit var endOverlay: LinearLayout
+              private lateinit var errorText: TextView
+              private lateinit var endScoreText: TextView
+              private lateinit var endDetailText: TextView
+
+              private val permissionLauncher =
+                  registerForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
+                      if (granted) {
+                          startCamera()
+                      } else {
+                          errorText.text = "ما عطيتيش الإذن للكاميرا. فعّلو من إعدادات التطبيق وعاود."
+                      }
+                  }
+
+              private val ticker = object : Runnable {
+                  override fun run() {
+                      if (!playing) return
+                      timeLeft--
+                      updateHud()
+                      if (timeLeft <= 0) {
+                          endRound()
+                      } else {
+                          handler.postDelayed(this, 1000)
+                      }
+                  }
+              }
+
+              override fun onCreate(savedInstanceState: Bundle?) {
+                  super.onCreate(savedInstanceState)
+                  window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+                  analysisExecutor = Executors.newSingleThreadExecutor()
+                  tone = try {
+                      ToneGenerator(AudioManager.STREAM_MUSIC, 80)
+                  } catch (e: Exception) {
+                      null
+                  }
+                  setContentView(buildUi())
+                  updateHud()
+              }
+
+              override fun onDestroy() {
+                  super.onDestroy()
+                  handler.removeCallbacksAndMessages(null)
+                  analysisExecutor.shutdown()
+                  tone?.release()
+              }
+
+              private fun dp(v: Int): Int = (v * resources.displayMetrics.density).toInt()
+
+              private fun label(text: String, size: Float, color: Int, bold: Boolean = false): TextView {
+                  return TextView(this).apply {
+                      this.text = text
+                      textSize = size
+                      setTextColor(color)
+                      gravity = Gravity.CENTER
+                      if (bold) typeface = Typeface.DEFAULT_BOLD
+                  }
+              }
+
+              private fun pill(text: String, stroke: Int, fill: Int): Button {
+                  return Button(this).apply {
+                      this.text = text
+                      setTextColor(Color.WHITE)
+                      isAllCaps = false
+                      textSize = 16f
+                      background = GradientDrawable().apply {
+                          shape = GradientDrawable.RECTANGLE
+                          cornerRadius = dp(40).toFloat()
+                          setColor(fill)
+                          setStroke(dp(2), stroke)
+                      }
+                      setPadding(dp(28), dp(10), dp(28), dp(10))
+                  }
+              }
+
+              private fun circle(text: String, size: Int, stroke: Int, fill: Int): Button {
+                  return Button(this).apply {
+                      this.text = text
+                      setTextColor(Color.WHITE)
+                      isAllCaps = false
+                      textSize = 12f
+                      setPadding(0, 0, 0, 0)
+                      background = GradientDrawable().apply {
+                          shape = GradientDrawable.OVAL
+                          setColor(fill)
+                          setStroke(dp(3), stroke)
+                      }
+                      layoutParams = LinearLayout.LayoutParams(dp(size), dp(size)).apply {
+                          marginStart = dp(10)
+                          marginEnd = dp(10)
+                      }
+                  }
+              }
+
+              private fun overlay(): LinearLayout {
+                  return LinearLayout(this).apply {
+                      orientation = LinearLayout.VERTICAL
+                      gravity = Gravity.CENTER
+                      setBackgroundColor(BG)
+                      setPadding(dp(28), dp(28), dp(28), dp(28))
+                      isClickable = true
+                  }
+              }
+
+              private fun buildUi(): View {
+                  val root = FrameLayout(this)
+                  root.setBackgroundColor(Color.BLACK)
+
+                  previewView = PreviewView(this)
+                  root.addView(previewView, FrameLayout.LayoutParams(-1, -1))
+
+                  reticle = ReticleView(this)
+                  root.addView(reticle, FrameLayout.LayoutParams(-1, -1))
+
+                  flashView = View(this)
+                  root.addView(flashView, FrameLayout.LayoutParams(-1, -1))
+
+                  // HUD
+                  val hud = LinearLayout(this).apply {
+                      orientation = LinearLayout.HORIZONTAL
+                      setPadding(dp(12), dp(10), dp(12), dp(10))
+                      setBackgroundColor(Color.parseColor("#99070B14"))
+                  }
+                  scoreText = label("", 18f, Color.WHITE, true)
+                  timeText = label("", 22f, CYAN, true)
+                  accText = label("", 18f, Color.WHITE, true)
+                  for (t in listOf(scoreText, timeText, accText)) {
+                      hud.addView(t, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+                  }
+                  root.addView(hud, FrameLayout.LayoutParams(-1, -2, Gravity.TOP))
+
+                  // Bottom controls
+                  val bar = LinearLayout(this).apply {
+                      orientation = LinearLayout.VERTICAL
+                      setPadding(dp(14), dp(10), dp(14), dp(18))
+                      setBackgroundColor(Color.parseColor("#99070B14"))
+                  }
+
+                  val settings = LinearLayout(this).apply {
+                      orientation = LinearLayout.HORIZONTAL
+                      gravity = Gravity.CENTER_VERTICAL
+                  }
+                  val modeButton = Button(this).apply {
+                      isAllCaps = false
+                      setTextColor(Color.WHITE)
+                      textSize = 13f
+                      text = "الهدف: " + modeNames[0]
+                      background = GradientDrawable().apply {
+                          shape = GradientDrawable.RECTANGLE
+                          cornerRadius = dp(10).toFloat()
+                          setColor(Color.parseColor("#101A2C"))
+                          setStroke(dp(1), Color.parseColor("#31466A"))
+                      }
+                      setOnClickListener {
+                          modeIndex = (modeIndex + 1) % modeNames.size
+                          lockFrames = 0
+                          text = "الهدف: " + modeNames[modeIndex]
+                      }
+                  }
+                  settings.addView(modeButton, LinearLayout.LayoutParams(0, dp(44), 1f))
+
+                  val sensBox = LinearLayout(this).apply {
+                      orientation = LinearLayout.VERTICAL
+                      gravity = Gravity.CENTER
+                  }
+                  sensBox.addView(label("الحساسية", 11f, MUTED))
+                  val seek = SeekBar(this).apply {
+                      max = 39
+                      progress = sensitivity - 1
+                      setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
+                          override fun onProgressChanged(sb: SeekBar?, p: Int, fromUser: Boolean) {
+                              sensitivity = p + 1
+                          }
+                          override fun onStartTrackingTouch(sb: SeekBar?) {}
+                          override fun onStopTrackingTouch(sb: SeekBar?) {}
+                      })
+                  }
+                  sensBox.addView(seek, LinearLayout.LayoutParams(-1, -2))
+                  settings.addView(sensBox, LinearLayout.LayoutParams(0, -2, 1f).apply { marginStart = dp(12) })
+                  bar.addView(settings, LinearLayout.LayoutParams(-1, -2))
+
+                  val row = LinearLayout(this).apply {
+                      orientation = LinearLayout.HORIZONTAL
+                      gravity = Gravity.CENTER
+                  }
+                  row.setPadding(0, dp(10), 0, 0)
+
+                  torchButton = circle("فلاش", 60, Color.parseColor("#31466A"), Color.parseColor("#101A2C"))
+                  torchButton.isEnabled = false
+                  torchButton.setOnClickListener { toggleTorch() }
+
+                  val fireButton = circle("FIRE", 92, PINK, Color.parseColor("#D81B7A"))
+                  fireButton.textSize = 16f
+                  fireButton.typeface = Typeface.DEFAULT_BOLD
+                  fireButton.setOnClickListener { fire(it) }
+
+                  val resetButton = circle("عاود", 60, Color.parseColor("#31466A"), Color.parseColor("#101A2C"))
+                  resetButton.setOnClickListener { if (startOverlay.visibility != View.VISIBLE) startRound() }
+
+                  row.addView(torchButton)
+                  row.addView(fireButton)
+                  row.addView(resetButton)
+                  bar.addView(row, LinearLayout.LayoutParams(-1, -2))
+                  root.addView(bar, FrameLayout.LayoutParams(-1, -2, Gravity.BOTTOM))
+
+                  // Start overlay
+                  startOverlay = overlay()
+                  startOverlay.addView(label("LIGHT WARS", 38f, CYAN, true))
+                  startOverlay.addView(
+                      label(
+                          "لعبة laser tag بالكاميرا.\nوجّه الدائرة على ضوء الخصم (فلاش تيليفونو) وضغط FIRE. إلا كان الضوء داخل الدائرة، كتحسب ليك إصابة.\n\n" +
+                              "1. الخصم يشعل الفلاش ويحط ضهر تيليفونو نحوك.\n2. عندك 60 ثانية.",
+                          15f, MUTED
+                      ).apply { setPadding(0, dp(16), 0, dp(24)) }
+                  )
+                  val startButton = pill("ابدأ الجولة", CYAN, Color.parseColor("#0C3B46"))
+                  startButton.setOnClickListener {
+                      errorText.text = ""
+                      if (ContextCompat.checkSelfPermission(this, Manifest.permission.CAMERA) ==
+                          PackageManager.PERMISSION_GRANTED
+                      ) {
+                          startCamera()
+                      } else {
+                          permissionLauncher.launch(Manifest.permission.CAMERA)
+                      }
+                  }
+                  startOverlay.addView(startButton)
+                  errorText = label("", 14f, PINK).apply { setPadding(0, dp(14), 0, 0) }
+                  startOverlay.addView(errorText)
+                  root.addView(startOverlay, FrameLayout.LayoutParams(-1, -1))
+
+                  // End overlay
+                  endOverlay = overlay()
+                  endOverlay.visibility = View.GONE
+                  endOverlay.addView(label("انتهى الوقت", 30f, Color.WHITE, true))
+                  endScoreText = label("0", 64f, LIME, true)
+                  endOverlay.addView(endScoreText)
+                  endDetailText = label("", 15f, MUTED).apply { setPadding(0, dp(8), 0, dp(24)) }
+                  endOverlay.addView(endDetailText)
+                  val again = pill("جولة جديدة", CYAN, Color.parseColor("#0C3B46"))
+                  again.setOnClickListener { startRound() }
+                  endOverlay.addView(again)
+                  root.addView(endOverlay, FrameLayout.LayoutParams(-1, -1))
+
+                  return root
+              }
+
+              private fun startCamera() {
+                  val future = ProcessCameraProvider.getInstance(this)
+                  future.addListener({
+                      try {
+                          val provider = future.get()
+                          val preview = Preview.Builder().build()
+                          preview.setSurfaceProvider(previewView.surfaceProvider)
+                          val analysis = ImageAnalysis.Builder()
+                              .setBackpressureStrategy(ImageAnalysis.STRATEGY_KEEP_ONLY_LATEST)
+                              .setOutputImageFormat(ImageAnalysis.OUTPUT_IMAGE_FORMAT_RGBA_8888)
+                              .build()
+                          analysis.setAnalyzer(analysisExecutor) { image -> analyze(image) }
+                          provider.unbindAll()
+                          val cam = provider.bindToLifecycle(
+                              this, CameraSelector.DEFAULT_BACK_CAMERA, preview, analysis
+                          )
+                          camera = cam
+                          torchButton.isEnabled = cam.cameraInfo.hasFlashUnit()
+                          startOverlay.visibility = View.GONE
+                          startRound()
+                      } catch (e: Exception) {
+                          errorText.text = "ما قدرناش نفتحو الكاميرا: " + (e.message ?: "")
+                      }
+                  }, ContextCompat.getMainExecutor(this))
+              }
+
+              private fun isTarget(r: Int, g: Int, b: Int, mode: Int): Boolean {
+                  return when (mode) {
+                      0 -> (299 * r + 587 * g + 114 * b) / 1000 > 215
+                      1 -> r > 180 && g < 90 && b < 90
+                      2 -> g > 160 && r < 100 && b < 110
+                      else -> b > 170 && r < 90 && g < 120
+                  }
+              }
+
+              private fun analyze(image: ImageProxy) {
+                  try {
+                      val plane = image.planes[0]
+                      val buf = plane.buffer
+                      val rowStride = plane.rowStride
+                      val pixelStride = plane.pixelStride
+                      val w = image.width
+                      val h = image.height
+                      val x0 = (w * 0.35f).toInt()
+                      val x1 = (w * 0.65f).toInt()
+                      val y0 = (h * 0.35f).toInt()
+                      val y1 = (h * 0.65f).toInt()
+                      val mode = modeIndex
+                      var count = 0
+                      var total = 0
+                      var y = y0
+                      while (y < y1) {
+                          var x = x0
+                          while (x < x1) {
+                              val i = y * rowStride + x * pixelStride
+                              val r = buf.get(i).toInt() and 0xFF
+                              val g = buf.get(i + 1).toInt() and 0xFF
+                              val b = buf.get(i + 2).toInt() and 0xFF
+                              if (isTarget(r, g, b, mode)) count++
+                              total++
+                              x += 2
+                          }
+                          y += 2
+                      }
+                      val need = maxOf(2, (total * sensitivity / 1000f).toInt())
+                      lockFrames = if (count >= need) lockFrames + 1 else 0
+                      val nowLocked = lockFrames >= 2
+                      if (nowLocked != locked) {
+                          locked = nowLocked
+                          runOnUiThread { reticle.locked = nowLocked }
+                      }
+                  } catch (e: Exception) {
+                      // skip this frame
+                  } finally {
+                      image.close()
+                  }
+              }
+
+              private fun toggleTorch() {
+                  val cam = camera ?: return
+                  torchOn = !torchOn
+                  cam.cameraControl.enableTorch(torchOn)
+                  torchButton.alpha = if (torchOn) 1f else 0.7f
+                  torchButton.text = if (torchOn) "فلاش ✓" else "فلاش"
+              }
+
+              private fun flash(color: Int) {
+                  flashView.setBackgroundColor(color)
+                  handler.postDelayed({ flashView.setBackgroundColor(Color.TRANSPARENT) }, 140)
+              }
+
+              private fun fire(v: View) {
+                  val now = System.currentTimeMillis()
+                  if (!playing || now - lastFire < 350) return
+                  lastFire = now
+                  shots++
+                  tone?.startTone(ToneGenerator.TONE_PROP_BEEP, 90)
+                  if (locked) {
+                      score++
+                      flash(Color.parseColor("#557DFF6B"))
+                      v.performHapticFeedback(HapticFeedbackConstants.LONG_PRESS)
+                      handler.postDelayed({ tone?.startTone(ToneGenerator.TONE_PROP_ACK, 120) }, 120)
+                  } else {
+                      flash(Color.parseColor("#33FF3D9A"))
+                      v.performHapticFeedback(HapticFeedbackConstants.VIRTUAL_KEY)
+                  }
+                  updateHud()
+              }
+
+              private fun updateHud() {
+                  scoreText.text = "إصابات: $score"
+                  timeText.text = "$timeLeft"
+                  timeText.setTextColor(if (timeLeft <= 10) PINK else CYAN)
+                  val acc = if (shots > 0) score * 100 / shots else 0
+                  accText.text = "دقة: $acc%"
+              }
+
+              private fun startRound() {
+                  score = 0
+                  shots = 0
+                  timeLeft = ROUND_SECONDS
+                  playing = true
+                  endOverlay.visibility = View.GONE
+                  updateHud()
+                  handler.removeCallbacks(ticker)
+                  handler.postDelayed(ticker, 1000)
+              }
+
+              private fun endRound() {
+                  playing = false
+                  handler.removeCallbacks(ticker)
+                  val acc = if (shots > 0) score * 100 / shots else 0
+                  endScoreText.text = "$score"
+                  endDetailText.text = if (shots > 0) {
+                      "ضربتي $score من $shots طلقة، يعني دقة $acc%."
+                  } else {
+                      "ما طلقتي حتى طلقة."
+                  }
+                  endOverlay.visibility = View.VISIBLE
+              }
+          }
+          EOF
+
+      - name: Build debug APK
+        run: gradle assembleDebug --no-daemon
+
+      - name: Upload APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: LightWars-apk
+          path: build/outputs/apk/debug/*.apk
